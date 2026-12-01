@@ -3,13 +3,14 @@ use crate::{
     asn1_parser::encode_asn1_length,
     labeling::{label_tree, LabelObject},
     mutator::{self, Mutation},
-    rpki::rpki_utils::{self, byt_to_in},
+    rpki::rpki_utils::{self},
     tree_paths::{CertificatePaths, MFTPaths, ROAPaths},
 };
 
 #[cfg(feature = "research")]
 use research::prot;
 use base64::{prelude::BASE64_STANDARD, Engine};
+use serde_json::{json, Value as JsonValue};
 use chrono::{DateTime, TimeZone, Utc};
 use rand::prelude::SliceRandom;
 use rand::Rng;
@@ -18,7 +19,7 @@ use std::{
     fmt,
     str::from_utf8,
 };
-use serde_json::{json, Value as JsonValue};
+// use serde_json::{json, Value as JsonValue};
 
 use crate::asn1_parser::Element;
 use crate::labels::LabelName::{SignedObjectContentInfo, SignedObjectEncapContentInfo};
@@ -210,10 +211,10 @@ impl Token {
         let len_val = (self.length, len_display, encode_asn1_length(self.length));
 
         let con_display = format!("{}", hex::encode(&self.data));
-        let try_utf8 = from_utf8(&self.data);
-        let con_val = match try_utf8{
-            Ok(val) => (val.to_string(), val.to_string(), val.to_string(), self.data.clone()),
-            Err(_) => (con_display.clone(), con_display.clone(), con_display, self.data.clone())
+        let editable = editable_text(&self.data);
+        let con_val = match from_utf8(&self.data){
+            Ok(val) => (val.to_string(), val.to_string(), editable, self.data.clone()),
+            Err(_) => (con_display.clone(), con_display, editable, self.data.clone())
         };
         (info_str, tag_val, len_val, con_val)
     }
@@ -223,10 +224,11 @@ impl Token {
             return "".to_string();
         }
         if let Some(label) = self.info.clone() {
+            // parse_ip uses the AFI: 1 = IPv4, 2 = IPv6
             let ip_fam = if label.is_ipv4() {
-                Some(2)
-            } else if label.is_ipv6() {
                 Some(1)
+            } else if label.is_ipv6() {
+                Some(2)
             } else {
                 None
             };
@@ -241,7 +243,8 @@ impl Token {
 
             if label.is_signature() {
                 if just_info{
-                    return format!("{}", hex::encode(&self.data));
+                    // Includes the unused-bits byte so the encoder's "0x" input restores it exactly
+                    return format!("0x{}", hex::encode(&self.data));
                 }
                 return format!("{} (Signature)", hex::encode(&self.data));
             }
@@ -268,26 +271,37 @@ impl Token {
         (format!("0x{}", hex::encode(&self.data)), human_readable)
     }
 
+    /// Formats UTCTime (YYMMDDHHMMSSZ) and GeneralizedTime (YYYYMMDDHHMMSSZ) for display.
+    /// Two-digit UTCTime years follow RFC 5280: 50-99 -> 19YY, 00-49 -> 20YY.
     fn format_timestamp(&self, timestamp: &str) -> Option<String> {
-        if (timestamp.len() != 13 && timestamp.len() != 15) || !timestamp.ends_with('Z') {
+        if !timestamp.is_ascii() || (timestamp.len() != 13 && timestamp.len() != 15) || !timestamp.ends_with('Z') {
             println!("Timestamp format invalid: {}", timestamp);
             return None; // Invalid format
         }
 
-        let offset = if timestamp.len() == 13 {0} else {2}; // If year is 4 digits, need 2 offset
-        let year = 2000 + timestamp[0 + offset .. 2 + offset].parse::<i32>().ok()?; // Assuming 21st century
-        let month = timestamp[2 + offset .. 4 + offset ].parse::<u32>().ok()?;
-        let day = timestamp[4 + offset .. 6 + offset].parse::<u32>().ok()?;
-        let hour = timestamp[6 + offset .. 8 + offset ].parse::<u32>().ok()?;
-        let minute = timestamp[8 + offset .. 10 + offset].parse::<u32>().ok()?;
-        let second = timestamp[10  + offset .. 12 + offset].parse::<u32>().ok()?;
+        let (year, rest) = if timestamp.len() == 13 {
+            let yy = timestamp[0..2].parse::<i32>().ok()?;
+            (if yy >= 50 { 1900 + yy } else { 2000 + yy }, &timestamp[2..])
+        } else {
+            (timestamp[0..4].parse::<i32>().ok()?, &timestamp[4..])
+        };
+        let month = rest[0..2].parse::<u32>().ok()?;
+        let day = rest[2..4].parse::<u32>().ok()?;
+        let hour = rest[4..6].parse::<u32>().ok()?;
+        let minute = rest[6..8].parse::<u32>().ok()?;
+        let second = rest[8..10].parse::<u32>().ok()?;
 
-        let naive_dt = DateTime::from_timestamp(
-            Utc.with_ymd_and_hms(year, month, day, hour, minute, second).single()?.timestamp(),
-            0,
-        )?;
+        let dt = Utc.with_ymd_and_hms(year, month, day, hour, minute, second).single()?;
+        Some(dt.format("%Y-%m-%d %H:%M:%S UTC").to_string())
+    }
 
-        Some(naive_dt.format("%Y-%m-%d %H:%M:%S UTC").to_string())
+    /// Formats an ASN.1 TIME value (ISO 8601, extended RFC 3339 or basic YYYYMMDDHHMMSSZ form).
+    fn format_iso_time(timestamp: &str) -> Option<String> {
+        if let Ok(dt) = DateTime::parse_from_rfc3339(timestamp) {
+            return Some(dt.with_timezone(&Utc).format("%Y-%m-%d %H:%M:%S UTC").to_string());
+        }
+        let naive = chrono::NaiveDateTime::parse_from_str(timestamp, "%Y%m%d%H%M%SZ").ok()?;
+        Some(naive.and_utc().format("%Y-%m-%d %H:%M:%S UTC").to_string())
     }
 
     /// Returns: (What should be shown when clicked, what should be shown in overview, binary data for hex representation)
@@ -306,20 +320,13 @@ impl Token {
                 let len_display = format!("({} byte)", self.visual_length);
                 let len_val = (self.length, len_display, encode_asn1_length(self.length));
 
-                let display = if self.data[0] == 0xFF {
-                    "true".to_string()
-                } else if self.data[0] == 0x00{
-                    "false".to_string()
-                }
-                else{
-                    "true (non-DER)".to_string()
-                };
-
-                let human_readble = if self.data[0] > 0 {
-                    "true".to_string()
-                }
-                else{
-                    "false".to_string()
+                let (display, human_readble) = match self.data.as_slice() {
+                    [] => ("".to_string(), "".to_string()),
+                    [0xFF] => ("true".to_string(), "true".to_string()),
+                    [0x00] => ("false".to_string(), "false".to_string()),
+                    // Keep non-DER values editable without silently normalizing them
+                    [b] => ("true (non-DER)".to_string(), format!("0x{:02x}", b)),
+                    _ => (format!("0x{} (non-DER)", hex::encode(&self.data)), format!("0x{}", hex::encode(&self.data))),
                 };
 
                 let con_val = (hex::encode(&self.data), display, human_readble, self.data.clone());
@@ -426,12 +433,13 @@ impl Token {
                 let con_val = (con_display.clone(), con_display, oid.to_string(), self.data.clone());
                 (info_str, tag_val, len_val, con_val)
             }
-            0x02 => {
-                // Integer
+            0x02 | 0x0A => {
+                // Integer / Enumerated
+                let name = if self.tag_u == 0x02 { "INTEGER" } else { "ENUMERATED" };
                 let dv = if self.tag_u == self.visual_tag[0] {
-                    "INTEGER".to_string()
+                    name.to_string()
                 } else {
-                    format!("[tag {} (original INTEGER)]", self.visual_tag[0])
+                    format!("[tag {} (original {})]", self.visual_tag[0], name)
                 };
                 let tag_display = dv;
 
@@ -440,7 +448,7 @@ impl Token {
                 let len_display = format!("({} byte)", self.visual_length);
                 let len_val = (self.visual_length, len_display, encode_asn1_length(self.visual_length));
 
-                let con_display = format!("{}", byt_to_in(&self.data));
+                let con_display = der_int_to_decimal(&self.data);
                 let con_val = (con_display.clone(), con_display.clone(), con_display.clone(), self.data.clone());
                 (info_str, tag_val, len_val, con_val)
             }
@@ -477,13 +485,10 @@ impl Token {
                 let len_val = (self.visual_length, len_display, encode_asn1_length(self.visual_length));
 
                 let data_dec = from_utf8(&self.data).unwrap_or_default();
-                let parsed = chrono::DateTime::parse_from_rfc3339(data_dec);
-                if parsed.is_err() {
-                    return self.to_string_val(); // TODO: Fix this
-                }
-
-                let parsed = parsed.unwrap();
-                let con_display = parsed.format("%Y-%m-%d %H:%M:%S").to_string();
+                let con_display = match Self::format_iso_time(data_dec) {
+                    Some(d) => d,
+                    None => return self.to_string_val(),
+                };
 
                 let con_val = (con_display.clone(), con_display.clone(), con_display, self.data.clone());
 
@@ -503,7 +508,7 @@ impl Token {
                 let len_val = (self.visual_length, len_display, encode_asn1_length(self.visual_length));
                 let data_dec = from_utf8(&self.data).unwrap_or_default();
 
-                let con_display = self.format_timestamp(data_dec).unwrap();
+                let con_display = self.format_timestamp(data_dec).unwrap_or_else(|| data_dec.to_string());
 
                 let con_val = (con_display.clone(), con_display.clone(), con_display, self.data.clone());
 
@@ -523,7 +528,7 @@ impl Token {
                 let len_val = (self.visual_length, len_display, encode_asn1_length(self.visual_length));
                 let data_dec = from_utf8(&self.data).unwrap_or_default();
 
-                let con_display = self.format_timestamp(data_dec).unwrap();
+                let con_display = self.format_timestamp(data_dec).unwrap_or_else(|| data_dec.to_string());
 
                 let con_val = (con_display.clone(), con_display.clone(), con_display, self.data.clone());
 
@@ -542,14 +547,14 @@ impl Token {
 
                 let len_display = format!("({} byte)", self.data.len().to_string());
                 let len_val = (self.visual_length, len_display, encode_asn1_length(self.visual_length));
-                let tmp = hex::encode(&self.data);
-                let data_dec = from_utf8(&self.data).unwrap_or(&tmp);
+                let decoded = decode_asn1_string(self.tag_u, &self.data);
+                let editable = match &decoded {
+                    Some(text) if !text.starts_with("0x") => text.clone(),
+                    _ => format!("0x{}", hex::encode(&self.data)),
+                };
+                let shown = decoded.unwrap_or_else(|| hex::encode(&self.data));
 
-                let con_val = (
-                    data_dec.to_string(),
-                    data_dec.to_string(),
-                   data_dec.to_string(), self.data.clone(),
-                );
+                let con_val = (shown.clone(), shown, editable, self.data.clone());
                 (info_str,tag_val, len_val, con_val)
             }
             0x03 | 0x23 => {
@@ -564,7 +569,7 @@ impl Token {
                 let tag_val = (self.tag_u, tag_display, self.visual_tag.clone());
                 let len_display = if self.data.len() == 0{format!(
                     "(0 bit)")} else{format!("({} bit)",
-                    (self.data.len() - 1) * 8 - self.data[0] as usize
+                    ((self.data.len() - 1) * 8).saturating_sub(self.data[0] as usize)
                 )};
                 let len_val = (self.visual_length, len_display, encode_asn1_length(self.visual_length));
 
@@ -578,7 +583,7 @@ impl Token {
                 let tag_display = if self.tag_u == self.visual_tag[0] {
                     "RELATIVE OID".to_string()
                 } else {
-                    format!("[tag {} (original BITSTRING)]", self.visual_tag[0])
+                    format!("[tag {} (original RELATIVE OID)]", self.visual_tag[0])
                 };
 
                 let tag_val = (self.tag_u, tag_display, self.visual_tag.clone());
@@ -586,14 +591,182 @@ impl Token {
                 let len_display = format!("({} byte)", self.visual_length);
                 let len_val = (self.visual_length, len_display, encode_asn1_length(self.visual_length));
 
-                let con_display = format!("{}", hex::encode(&self.data));
+                let con_display = decode_subidentifiers(&self.data)
+                    .map(|arcs| arcs.iter().map(|a| a.to_string()).collect::<Vec<_>>().join("."))
+                    .unwrap_or_else(|| format!("0x{}", hex::encode(&self.data)));
                 let con_val = (con_display.clone(), con_display.clone(), con_display.clone(), self.data.clone());
+                (info_str, tag_val, len_val, con_val)
+            }
+            0x09 => {
+                let tag_display = if self.tag_u == self.visual_tag[0] {
+                    "REAL".to_string()
+                } else {
+                    format!("[tag {} (original REAL)]", self.visual_tag[0])
+                };
+                let tag_val = (self.tag_u, tag_display, self.visual_tag.clone());
+
+                let len_display = format!("({} byte)", self.visual_length);
+                let len_val = (self.visual_length, len_display, encode_asn1_length(self.visual_length));
+
+                let con_display = decode_real(&self.data).unwrap_or_else(|| format!("0x{}", hex::encode(&self.data)));
+                let con_val = (con_display.clone(), con_display.clone(), con_display, self.data.clone());
+                (info_str, tag_val, len_val, con_val)
+            }
+            0x1F if self.visual_tag.len() == 2 && (31..=34).contains(&self.visual_tag[1]) => {
+                // Universal types with tag numbers >= 31 use a two byte identifier (0x1F, number).
+                // The frontend identifies them by their tag number, so report that as the tag value.
+                let number = self.visual_tag[1];
+                let name = match number { 31 => "DATE", 32 => "TIME-OF-DAY", 33 => "DATE-TIME", _ => "DURATION" };
+                let tag_val = (number, name.to_string(), self.visual_tag.clone());
+
+                let len_display = format!("({} byte)", self.visual_length);
+                let len_val = (self.visual_length, len_display, encode_asn1_length(self.visual_length));
+
+                let con_display = from_utf8(&self.data).ok()
+                    .and_then(|raw| format_high_tag_time(number, raw))
+                    .unwrap_or_else(|| editable_text(&self.data));
+                let con_val = (con_display.clone(), con_display.clone(), con_display, self.data.clone());
                 (info_str, tag_val, len_val, con_val)
             }
             _ => {
                 self.to_string_val()
             }
         }
+    }
+}
+
+/// Text for the edit field of content without a type specific representation: printable
+/// UTF-8 as is, everything else (and text that itself starts with "0x") as "0x"-prefixed hex.
+pub fn editable_text(data: &[u8]) -> String {
+    match from_utf8(data) {
+        Ok(text) if !text.starts_with("0x")
+            && !text.chars().any(|c| c.is_control() && !matches!(c, '\n' | '\r' | '\t')) => text.to_string(),
+        _ if data.is_empty() => String::new(),
+        _ => format!("0x{}", hex::encode(data)),
+    }
+}
+
+/// Decodes the character string types. BMPString is UTF-16BE, UniversalString UTF-32BE,
+/// all others are treated as UTF-8 (a superset of the ASCII based types).
+pub fn decode_asn1_string(tag: u8, data: &[u8]) -> Option<String> {
+    match tag {
+        0x1E => {
+            if data.len() % 2 != 0 { return None; }
+            let units: Vec<u16> = data.chunks(2).map(|c| u16::from_be_bytes([c[0], c[1]])).collect();
+            String::from_utf16(&units).ok()
+        }
+        0x1C => {
+            if data.len() % 4 != 0 { return None; }
+            data.chunks(4)
+                .map(|c| char::from_u32(u32::from_be_bytes([c[0], c[1], c[2], c[3]])))
+                .collect::<Option<String>>()
+        }
+        _ => from_utf8(data).ok().map(|s| s.to_string()),
+    }
+}
+
+/// Decodes a two's complement big-endian INTEGER of any size to decimal.
+pub fn der_int_to_decimal(data: &[u8]) -> String {
+    if data.is_empty() {
+        return String::new();
+    }
+    let negative = data[0] & 0x80 != 0;
+    let mut magnitude = data.to_vec();
+    if negative {
+        // Two's complement negation: invert and add one
+        for b in magnitude.iter_mut() { *b = !*b; }
+        for b in magnitude.iter_mut().rev() {
+            let (v, overflow) = b.overflowing_add(1);
+            *b = v;
+            if !overflow { break; }
+        }
+    }
+    // Repeated division by 10 on the base-256 digits
+    let mut digits = vec![];
+    while magnitude.iter().any(|b| *b != 0) {
+        let mut rem = 0u32;
+        for b in magnitude.iter_mut() {
+            let cur = (rem << 8) | *b as u32;
+            *b = (cur / 10) as u8;
+            rem = cur % 10;
+        }
+        digits.push((b'0' + rem as u8) as char);
+    }
+    if digits.is_empty() {
+        digits.push('0');
+    }
+    if negative {
+        digits.push('-');
+    }
+    digits.iter().rev().collect()
+}
+
+/// Splits base-128 encoded subidentifiers (OID / RELATIVE-OID content).
+/// Returns None for truncated encodings or values that do not fit into 128 bit.
+pub fn decode_subidentifiers(encoded: &[u8]) -> Option<Vec<u128>> {
+    let mut arcs = vec![];
+    let mut value: u128 = 0;
+    let mut in_progress = false;
+    for &byte in encoded {
+        if value >> 121 != 0 {
+            return None;
+        }
+        value = (value << 7) | (byte & 0x7F) as u128;
+        in_progress = byte & 0x80 != 0;
+        if !in_progress {
+            arcs.push(value);
+            value = 0;
+        }
+    }
+    if in_progress { None } else { Some(arcs) }
+}
+
+/// Decodes an X.690 REAL (binary, decimal and special values) for display.
+pub fn decode_real(data: &[u8]) -> Option<String> {
+    let first = *data.first()?;
+    if data.len() == 1 {
+        return match first {
+            0x40 => Some("inf".into()),
+            0x41 => Some("-inf".into()),
+            0x42 => Some("nan".into()),
+            0x43 => Some("-0".into()),
+            _ => None,
+        };
+    }
+    if first & 0x80 == 0 {
+        // Decimal encoding (ISO 6093 NR1/NR2/NR3)
+        if first & 0x40 != 0 || !(1..=3).contains(&(first & 0x3F)) { return None; }
+        let text = from_utf8(&data[1..]).ok()?.trim().replace(',', ".");
+        let v = text.parse::<f64>().ok()?;
+        return Some(v.to_string());
+    }
+    let sign = if first & 0x40 != 0 { -1.0 } else { 1.0 };
+    let base: f64 = match (first >> 4) & 0x03 { 0 => 2.0, 1 => 8.0, 2 => 16.0, _ => return None };
+    let scale = ((first >> 2) & 0x03) as i32;
+    let (exp_len, exp_start) = match first & 0x03 {
+        3 => (*data.get(1)? as usize, 2),
+        n => (n as usize + 1, 1),
+    };
+    let exp_bytes = data.get(exp_start..exp_start + exp_len)?;
+    if exp_bytes.is_empty() || exp_bytes.len() > 4 { return None; }
+    let mut exponent: i64 = if exp_bytes[0] & 0x80 != 0 { -1 } else { 0 };
+    for b in exp_bytes { exponent = (exponent << 8) | *b as i64; }
+    let mantissa_bytes = &data[exp_start + exp_len..];
+    if mantissa_bytes.len() > 8 { return None; }
+    let mut mantissa: u64 = 0;
+    for b in mantissa_bytes { mantissa = (mantissa << 8) | *b as u64; }
+    let v = sign * mantissa as f64 * 2f64.powi(scale) * base.powf(exponent as f64);
+    Some(v.to_string())
+}
+
+/// Shows DATE / TIME-OF-DAY / DATE-TIME / DURATION content in the notation the editor accepts.
+fn format_high_tag_time(number: u8, raw: &str) -> Option<String> {
+    match number {
+        31 => chrono::NaiveDate::parse_from_str(raw, "%Y%m%d").ok().map(|d| d.format("%Y-%m-%d").to_string()),
+        32 => chrono::NaiveTime::parse_from_str(raw, "%H%M%S").ok().map(|t| t.format("%H:%M:%S").to_string()),
+        33 => chrono::NaiveDateTime::parse_from_str(raw, "%Y%m%dT%H%M%S").ok().map(|t| t.format("%Y-%m-%dT%H:%M:%S").to_string()),
+        34 if !raw.is_empty() => Some(format!("P{}", raw)),
+        _ => None,
     }
 }
 
@@ -758,46 +931,46 @@ impl Tree {
     /// the node carries no label), the node id and, for content nodes, the pretty printed content.
     /// The tag byte and the hex encoded content are stored as well, so that a tree written with
     /// this function can be read back in with [`Tree::from_json`].
-    pub fn to_json(&self, node_id: usize) -> JsonValue {
-        let node = match self.get_node(node_id) {
-            Some(node) => node,
-            None => return JsonValue::Null,
-        };
+    // pub fn to_json(&self, node_id: usize) -> JsonValue {
+    //     let node = match self.get_node(node_id) {
+    //         Some(node) => node,
+    //         None => return JsonValue::Null,
+    //     };
 
-        let name = node
-            .info
-            .clone()
-            .map(|l| format!("{}.{}", l.name.short_label(), l.index))
-            .unwrap_or_else(|| node_id.to_string());
+    //     let name = node
+    //         .info
+    //         .clone()
+    //         .map(|l| format!("{}.{}", l.name.short_label(), l.index))
+    //         .unwrap_or_else(|| node_id.to_string());
 
-        let mut obj = serde_json::Map::new();
-        obj.insert("name".to_string(), json!(name));
-        obj.insert("id".to_string(), json!(node.id));
-        obj.insert("tag".to_string(), json!(node.tag_u));
-        obj.insert("type".to_string(), json!(format!("{:?}", node.tag)));
+    //     let mut obj = serde_json::Map::new();
+    //     obj.insert("name".to_string(), json!(name));
+    //     obj.insert("id".to_string(), json!(node.id));
+    //     obj.insert("tag".to_string(), json!(node.tag_u));
+    //     obj.insert("type".to_string(), json!(format!("{:?}", node.tag)));
 
-        if let Some(label) = &node.info {
-            if let Ok(label) = serde_json::to_value(label) {
-                obj.insert("label".to_string(), label);
-            }
-        }
+    //     if let Some(label) = &node.info {
+    //         if let Ok(label) = serde_json::to_value(label) {
+    //             obj.insert("label".to_string(), label);
+    //         }
+    //     }
 
-        // Nodes with children hold their value in the children, only leaf content nodes carry
-        // content of their own.
-        if node.tag.is_content() && node.children.is_empty() {
-            let (_, _, _, con_val) = node.to_string_pretty();
-            obj.insert("content".to_string(), json!(con_val.1));
-            obj.insert("content_human".to_string(), json!(con_val.2));
-            obj.insert("data".to_string(), json!(hex::encode(&node.data)));
-        }
+    //     // Nodes with children hold their value in the children, only leaf content nodes carry
+    //     // content of their own.
+    //     if node.tag.is_content() && node.children.is_empty() {
+    //         let (_, _, _, con_val) = node.to_string_pretty();
+    //         obj.insert("content".to_string(), json!(con_val.1));
+    //         obj.insert("content_human".to_string(), json!(con_val.2));
+    //         obj.insert("data".to_string(), json!(hex::encode(&node.data)));
+    //     }
 
-        if !node.children.is_empty() {
-            let children: Vec<JsonValue> = node.children.iter().map(|c| self.to_json(*c)).collect();
-            obj.insert("children".to_string(), json!(children));
-        }
+    //     if !node.children.is_empty() {
+    //         let children: Vec<JsonValue> = node.children.iter().map(|c| self.to_json(*c)).collect();
+    //         obj.insert("children".to_string(), json!(children));
+    //     }
 
-        JsonValue::Object(obj)
-    }
+    //     JsonValue::Object(obj)
+    // }
 
     /// Serialize the whole tree into a pretty printed JSON string.
     pub fn to_json_string(&self) -> String {
@@ -824,57 +997,57 @@ impl Tree {
     }
 
     /// Restore a single node and, recursively, all its children.
-    fn node_from_json(&mut self, value: &JsonValue, parent: Option<usize>) -> Result<usize, String> {
-        let obj = value
-            .as_object()
-            .ok_or_else(|| "Expected a JSON object for every node".to_string())?;
+    // fn node_from_json(&mut self, value: &JsonValue, parent: Option<usize>) -> Result<usize, String> {
+    //     let obj = value
+    //         .as_object()
+    //         .ok_or_else(|| "Expected a JSON object for every node".to_string())?;
 
-        let id = obj
-            .get("id")
-            .and_then(|v| v.as_u64())
-            .ok_or_else(|| "Node is missing the field `id`".to_string())? as usize;
+    //     let id = obj
+    //         .get("id")
+    //         .and_then(|v| v.as_u64())
+    //         .ok_or_else(|| "Node is missing the field `id`".to_string())? as usize;
 
-        let tag = obj
-            .get("tag")
-            .and_then(|v| v.as_u64())
-            .ok_or_else(|| format!("Node {} is missing the field `tag`", id))? as u8;
+    //     let tag = obj
+    //         .get("tag")
+    //         .and_then(|v| v.as_u64())
+    //         .ok_or_else(|| format!("Node {} is missing the field `tag`", id))? as u8;
 
-        if self.tokens.contains_key(&id) {
-            return Err(format!("Duplicate node id {}", id));
-        }
+    //     if self.tokens.contains_key(&id) {
+    //         return Err(format!("Duplicate node id {}", id));
+    //     }
 
-        let data = match obj.get("data").and_then(|v| v.as_str()) {
-            Some(data) => {
-                hex::decode(data).map_err(|e| format!("Node {} has invalid content: {}", id, e))?
-            }
-            None => Vec::new(),
-        };
+    //     let data = match obj.get("data").and_then(|v| v.as_str()) {
+    //         Some(data) => {
+    //             hex::decode(data).map_err(|e| format!("Node {} has invalid content: {}", id, e))?
+    //         }
+    //         None => Vec::new(),
+    //     };
 
-        // The root is its own parent, just like in a freshly parsed tree.
-        let parent = parent.unwrap_or(id);
+    //     // The root is its own parent, just like in a freshly parsed tree.
+    //     let parent = parent.unwrap_or(id);
 
-        let mut token = Token::new(TypeTag::from_type_id(tag), data.len(), data, parent, id, tag);
-        token.visual_tag = vec![tag];
+    //     let mut token = Token::new(TypeTag::from_type_id(tag), data.len(), data, parent, id, tag);
+    //     token.visual_tag = vec![tag];
 
-        if let Some(label) = obj.get("label").filter(|l| !l.is_null()) {
-            let label: Label = serde_json::from_value(label.clone())
-                .map_err(|e| format!("Node {} has an invalid label: {}", id, e))?;
-            self.labels.insert(label.clone(), id);
-            token.info = Some(label);
-        }
+    //     if let Some(label) = obj.get("label").filter(|l| !l.is_null()) {
+    //         let label: Label = serde_json::from_value(label.clone())
+    //             .map_err(|e| format!("Node {} has an invalid label: {}", id, e))?;
+    //         self.labels.insert(label.clone(), id);
+    //         token.info = Some(label);
+    //     }
 
-        self.tokens.insert(id, token);
+    //     self.tokens.insert(id, token);
 
-        if let Some(children) = obj.get("children").and_then(|v| v.as_array()) {
-            let mut child_ids = Vec::with_capacity(children.len());
-            for child in children {
-                child_ids.push(self.node_from_json(child, Some(id))?);
-            }
-            self.tokens.get_mut(&id).unwrap().children = child_ids;
-        }
+    //     if let Some(children) = obj.get("children").and_then(|v| v.as_array()) {
+    //         let mut child_ids = Vec::with_capacity(children.len());
+    //         for child in children {
+    //             child_ids.push(self.node_from_json(child, Some(id))?);
+    //         }
+    //         self.tokens.get_mut(&id).unwrap().children = child_ids;
+    //     }
 
-        Ok(id)
-    }
+    //     Ok(id)
+    // }
 
 
 
@@ -1808,8 +1981,9 @@ impl Tree {
                     }
                     return (c, s);
                 }
-
-                let s = format!("{} [{}] Typ{} {:?}\n", space, descr(), node.tag_u, node.data);
+                
+                let typ = node.tag;
+                let s = format!("{} [{}] Typ{} {:?}\n", space, descr(), format!("{:?}", node.tag), node.data);
                 return (1, s);
             }
             TypeTag::Set => {
@@ -1909,10 +2083,134 @@ impl Tree {
                     let res = self.to_string(node.children[0], cur_depth + 1);
                     c += res.0;
                     s += &res.1;
-                    return (c, s);
+                    return (c, s); 
                 }
             }
         }
+    }
+
+    /// Build a JSON representation of the subtree rooted at `node_id`.
+    ///
+    /// Every node becomes an object carrying the name of the field (its label, or the node id if
+    /// the node carries no label), the node id and, for content nodes, the pretty printed content.
+    /// The tag byte and the hex encoded content are stored as well, so that a tree written with
+    /// this function can be read back in with [`Tree::from_json`].
+    pub fn to_json(&self, node_id: usize) -> JsonValue {
+        let node = match self.get_node(node_id) {
+            Some(node) => node,
+            None => return JsonValue::Null,
+        };
+
+        let name = node
+            .info
+            .clone()
+            .map(|l| format!("{}.{}", l.name.short_label(), l.index))
+            .unwrap_or_else(|| node_id.to_string());
+
+        let mut obj = serde_json::Map::new();
+        obj.insert("name".to_string(), json!(name));
+        obj.insert("id".to_string(), json!(node.id));
+        obj.insert("tag".to_string(), json!(node.tag_u));
+        obj.insert("type".to_string(), json!(format!("{:?}", node.tag)));
+
+        if let Some(label) = &node.info {
+            if let Ok(label) = serde_json::to_value(label) {
+                obj.insert("label".to_string(), label);
+            }
+        }
+
+        // Nodes with children hold their value in the children, only leaf content nodes carry
+        // content of their own.
+        if node.tag.is_content() && node.children.is_empty() {
+            let (_, _, _, con_val) = node.to_string_pretty();
+            obj.insert("content".to_string(), json!(con_val.1));
+            obj.insert("content_human".to_string(), json!(con_val.2));
+            obj.insert("data".to_string(), json!(hex::encode(&node.data)));
+        }
+
+        if !node.children.is_empty() {
+            let children: Vec<JsonValue> = node.children.iter().map(|c| self.to_json(*c)).collect();
+            obj.insert("children".to_string(), json!(children));
+        }
+
+        JsonValue::Object(obj)
+    }
+
+    /// Serialize the whole tree into a pretty printed JSON string.
+    // pub fn to_json_string(&self) -> String {
+    //     serde_json::to_string_pretty(&self.to_json(self.root_id)).unwrap_or_default()
+    // }
+
+    // /// Read an object back from the JSON produced by [`Tree::to_json`].
+    // pub fn from_json(json: &str) -> Result<Tree, String> {
+    //     let value: JsonValue = serde_json::from_str(json).map_err(|e| format!("Invalid JSON: {}", e))?;
+    //     Tree::from_json_value(&value)
+    // }
+
+    // /// Read an object back from an already parsed JSON value, see [`Tree::from_json`].
+    // pub fn from_json_value(value: &JsonValue) -> Result<Tree, String> {
+    //     let mut tree = Tree::new();
+    //     let root_id = tree.node_from_json(value, None)?;
+
+    //     tree.root_id = root_id;
+    //     tree.cur_index = tree.tokens.keys().max().cloned().unwrap_or(0);
+    //     // The lengths are not part of the JSON, they are recomputed from the content instead.
+    //     tree.fix_sizes(false);
+
+    //     Ok(tree)
+    // }
+
+    /// Restore a single node and, recursively, all its children.
+    fn node_from_json(&mut self, value: &JsonValue, parent: Option<usize>) -> Result<usize, String> {
+        let obj = value
+            .as_object()
+            .ok_or_else(|| "Expected a JSON object for every node".to_string())?;
+
+        let id = obj
+            .get("id")
+            .and_then(|v| v.as_u64())
+            .ok_or_else(|| "Node is missing the field `id`".to_string())? as usize;
+
+        let tag = obj
+            .get("tag")
+            .and_then(|v| v.as_u64())
+            .ok_or_else(|| format!("Node {} is missing the field `tag`", id))? as u8;
+
+        if self.tokens.contains_key(&id) {
+            return Err(format!("Duplicate node id {}", id));
+        }
+
+        let data = match obj.get("data").and_then(|v| v.as_str()) {
+            Some(data) => {
+                hex::decode(data).map_err(|e| format!("Node {} has invalid content: {}", id, e))?
+            }
+            None => Vec::new(),
+        };
+
+        // The root is its own parent, just like in a freshly parsed tree.
+        let parent = parent.unwrap_or(id);
+
+        let mut token = Token::new(TypeTag::from_type_id(tag), data.len(), data, parent, id, tag);
+        token.visual_tag = vec![tag];
+
+        if let Some(label) = obj.get("label").filter(|l| !l.is_null()) {
+            let label: Label = serde_json::from_value(label.clone())
+                .map_err(|e| format!("Node {} has an invalid label: {}", id, e))?;
+            self.labels.insert(label.clone(), id);
+            token.info = Some(label);
+        }
+
+        self.tokens.insert(id, token);
+
+        if let Some(children) = obj.get("children").and_then(|v| v.as_array()) {
+            let mut child_ids = Vec::with_capacity(children.len());
+            for child in children {
+                child_ids.push(self.node_from_json(child, Some(id))?);
+            }
+            self.tokens.get_mut(&id).unwrap().children = child_ids;
+        }
+
+        Ok(id)
     }
 
     pub fn get_node_by_label(&self, label: &Label) -> Option<&Token> {
@@ -2217,39 +2515,20 @@ pub fn encode_oid_from_string(oid_str: &str) -> Vec<u8> {
 
 pub fn decode_oid_to_string(encoded: &[u8]) -> String {
     if encoded.is_empty() {
-        panic!("Encoded OID cannot be empty");
+        return String::new();
     }
+    let arcs = match decode_subidentifiers(encoded) {
+        Some(arcs) if !arcs.is_empty() => arcs,
+        // Malformed: show raw bytes in a form the editor can write back unchanged
+        _ => return format!("0x{}", hex::encode(encoded)),
+    };
 
-    // Decode the first byte to get the first two components
-    let first_byte = encoded[0];
-    let first = first_byte / 40;
-    let second = first_byte % 40;
-    let mut oid = vec![first as u32, second as u32];
+    // The first subidentifier combines the first two arcs as 40 * X + Y (X <= 2)
+    let first = arcs[0];
+    let (x, y) = if first < 40 { (0, first) } else if first < 80 { (1, first - 40) } else { (2, first - 80) };
+    let mut oid = vec![x, y];
+    oid.extend_from_slice(&arcs[1..]);
 
-    // Decode the rest of the bytes
-    let mut value = 0u32;
-    let mut in_progress = false;
-
-    for &byte in &encoded[1..] {
-        if byte & 0x80 != 0 {
-            // Continuation byte
-            value = (value << 7) | (byte & 0x7F) as u32;
-            in_progress = true;
-        } else {
-            // Last byte of the component
-            value = (value << 7) | byte as u32;
-            oid.push(value);
-            value = 0;
-            in_progress = false;
-        }
-    }
-
-    // Ensure there are no incomplete components
-    if in_progress {
-        println!("Incomplete OID encoding");
-    }
-
-    // Convert the OID components to a dot-separated string
     oid.into_iter()
         .map(|v| v.to_string())
         .collect::<Vec<_>>()
@@ -2263,12 +2542,17 @@ pub fn decode_oid_to_string(encoded: &[u8]) -> String {
 // }
 
 fn vec_to_bin(bitstring: &Vec<u8>) -> String {
-    let bitstring = &bitstring[1..]; // Start at 1 because first byte contains offset
-    bitstring
+    // First byte is the number of unused bits in the last byte
+    let unused = bitstring[0] as usize;
+    let bits = bitstring[1..]
         .iter()
-        .map(|byte| format!("{:08b}", byte)) // Convert each byte to an 8-bit binary string
-        .collect::<Vec<String>>() // Collect into a vector of strings
-        .join("") // Join them together
+        .map(|byte| format!("{:08b}", byte))
+        .collect::<String>();
+    if unused > 7 || unused > bits.len() {
+        // Malformed unused-bits count: keep the bytes intact
+        return format!("0x{}", hex::encode(bitstring));
+    }
+    bits[..bits.len() - unused].to_string()
 }
 
 pub fn rpki_oid_map() -> HashMap<&'static str, &'static str> {
@@ -2339,7 +2623,6 @@ mod test {
     use crate::rpki::rpki::ObjectType;
     // use crate::tree_parser::int_to_hex;
     use base64::Engine;
-    use serde::__private::from_utf8_lossy;
 
     // #[test]
     // fn test_int_to_hex() {
@@ -2348,48 +2631,7 @@ mod test {
     //     }
     // }
 
-    fn decode_and_print(encoded: &str, object_type: ObjectType) {
-        let content = base64::engine::general_purpose::STANDARD
-            .decode(encoded)
-            .unwrap();
-        let parsed = crate::rpki::rpki::RpkiObject::parse_as(&content, object_type).unwrap();
-
-        let mut ids: Vec<_> = parsed.content.tokens.keys().collect();
-        ids.sort();
-        for i in ids {
-            let node = &parsed.content.tokens[i];
-            println!("{i} {:?} {}", &node, from_utf8_lossy(node.data.as_slice()));
-        }
-
-        println!("{:?}", &parsed.content.labels);
-    }
-
-    #[test]
-    fn test_serde_labels_roundtrip() {
-        use crate::labeling::Label;
-        use crate::labels::LabelName;
-
-        let mut tree = crate::tree_parser::Tree::new();
-        tree.labels.insert(Label::new(LabelName::Custom("a".to_string()), 0), 1);
-        tree.labels.insert(Label::new(LabelName::Custom("b".to_string()), 2), 3);
-
-        let json = serde_json::to_string(&tree).expect("labelled tree must serialize");
-        let restored: crate::tree_parser::Tree = serde_json::from_str(&json).unwrap();
-        assert_eq!(restored.labels, tree.labels);
-    }
-
-    #[test]
-    fn test_serde_legacy_empty_labels() {
-        let tree = crate::tree_parser::Tree::new();
-        let mut v: serde_json::Value = serde_json::to_value(&tree).unwrap();
-        v["labels"] = serde_json::json!({});
-        let restored: crate::tree_parser::Tree = serde_json::from_value(v).unwrap();
-        assert!(restored.labels.is_empty());
-    }
-
-    #[test]
-    fn test_tree_cert() {
-        let encoded = "MIIGajCCBVKgAwIBAgIUAQ0Mn0MoWEm/N8RwcTfl5ngiCgAwDQYJKoZIhvcNAQELBQAwLzE\
+    const CERT_B64: &str = "MIIGajCCBVKgAwIBAgIUAQ0Mn0MoWEm/N8RwcTfl5ngiCgAwDQYJKoZIhvcNAQELBQAwLzE\
         tMCsGA1UEAxMkNWU0YTIzZWEtZTgwYS00MDNlLWIwOGMtMjE3MWRhMjE1N2QzMB4XDTI1MDUwNTAwNDUzNVoXDTI3MD\
         gwODAwNDUzNVowLzEtMCsGA1UEAxMkMDM1NzI3MmMtYTc5YS00NWJmLTk1ODYtOTJkZDQ5ZWYzMjIzMIIBIjANBgkqh\
         kiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAmh7Vt6pWeKj3En/dL2k3uuyQA+/x7dHIQb/K9DpSU6ROR4xRB13okYgkEUOA\
@@ -2415,12 +2657,7 @@ mod test {
         IK2GPZotfxp7WpIst6toC+2pWaGLZWM0hTCSf/FZ2Uthc883xIqqyMb0ttxXaXqFRVdpKV9mJSGWWmgPAsK2tRCXz6e\
         QjpYtwrJ4ql4WlT46LjCPq3drhPJDr4=";
 
-        decode_and_print(encoded, ObjectType::CERTCA);
-    }
-
-    #[test]
-    fn test_tree_roa() {
-        let encoded = "MIIGdQYJKoZIhvcNAQcCoIIGZjCCBmICAQMxDTALBglghkgBZQMEAgEwKAYLKoZIhvcNAQk\
+    const ROA_B64: &str = "MIIGdQYJKoZIhvcNAQcCoIIGZjCCBmICAQMxDTALBglghkgBZQMEAgEwKAYLKoZIhvcNAQk\
         QARigGQQXMBUCASIwEDAOBAIAATAIMAYDBAAKAAGgggR0MIIEcDCCA1igAwIBAgIBATANBgkqhkiG9w0BAQsFADAzMT\
         EwLwYDVQQDEyhiNzY3NDJlMDlkY2NmMGRkNjBmYTczZTc1NmM5ZmY1MjQ2ZDUzNTA0MB4XDTI2MDQxODIwMTY0MVoXD\
         TI2MDcxODIwMTY0MVowMzExMC8GA1UEAxMoMWFkNDAyYTlkZTAwZDJlNTQyMDczYjhkMzRkNzVjN2IzYWIwOWI5MzCC\
@@ -2446,6 +2683,119 @@ mod test {
         vQaw3sgGm12KLkKxQJmivDHH1pzBVGaU77zwGUNb8ziiYb3XDvzURVlv5r+8GIWv+kADzG80JEjidwJoKPYkcLnRUci\
         AxildEsIELxwnjDClEdkjn2tPdzQSC0Y9MO1MtoM1AP3nA==";
 
+    fn decode_and_print(encoded: &str, object_type: ObjectType) {
+        let content = base64::engine::general_purpose::STANDARD
+            .decode(encoded)
+            .unwrap();
+        let parsed = crate::rpki::rpki::RpkiObject::parse_as(&content, object_type).unwrap();
+
+        let mut ids: Vec<_> = parsed.content.tokens.keys().collect();
+        ids.sort();
+        for i in ids {
+            let node = &parsed.content.tokens[i];
+            println!("{i} {:?} {}", &node, String::from_utf8_lossy(node.data.as_slice()));
+        }
+
+        println!("{:?}", &parsed.content.labels);
+    }
+
+    #[test]
+    fn test_tree_cert() {
+        let encoded = CERT_B64;
+
+        decode_and_print(encoded, ObjectType::CERTCA);
+    }
+
+    fn serde_roundtrip(encoded: &str, object_type: ObjectType) {
+        let content = base64::engine::general_purpose::STANDARD.decode(encoded).unwrap();
+        let parsed = crate::rpki::rpki::RpkiObject::parse_as(&content, object_type).unwrap();
+        assert!(!parsed.content.labels.is_empty());
+
+        let json = serde_json::to_string(&parsed.content).expect("labelled tree must serialize");
+        let restored: crate::tree_parser::Tree = serde_json::from_str(&json).unwrap();
+
+        assert!(restored == parsed.content);
+        assert_eq!(restored.encode(), parsed.content.encode());
+    }
+
+    #[test]
+    fn test_serde_roundtrip_cert() {
+        serde_roundtrip(CERT_B64, ObjectType::CERTCA);
+    }
+
+    #[test]
+    fn test_serde_roundtrip_roa() {
+        serde_roundtrip(ROA_B64, ObjectType::ROA);
+    }
+
+    #[test]
+    fn test_serde_legacy_empty_labels() {
+        let tree = crate::tree_parser::Tree::new();
+        let mut v: serde_json::Value = serde_json::to_value(&tree).unwrap();
+        v["labels"] = serde_json::json!({});
+        let restored: crate::tree_parser::Tree = serde_json::from_value(v).unwrap();
+        assert!(restored.labels.is_empty());
+    }
+
+    fn json_roundtrip(encoded: &str, object_type: ObjectType) {
+        let content = base64::engine::general_purpose::STANDARD
+            .decode(encoded)
+            .unwrap();
+        let parsed = crate::rpki::rpki::RpkiObject::parse_as(&content, object_type).unwrap();
+
+        let json = parsed.content.to_json_string();
+        let restored = crate::tree_parser::Tree::from_json(&json).unwrap();
+
+        assert_eq!(restored.root_id, parsed.content.root_id);
+        assert_eq!(restored.tokens.len(), parsed.content.tokens.len());
+        assert_eq!(restored.labels, parsed.content.labels);
+        // The restored tree has to encode back to the very same bytes.
+        assert_eq!(restored.encode(), parsed.content.encode());
+        assert_eq!(restored.to_json_string(), json);
+    }
+
+    #[test]
+    fn test_json_roundtrip_cert() {
+        json_roundtrip(CERT_B64, ObjectType::CERTCA);
+    }
+
+    #[test]
+    fn test_json_roundtrip_roa() {
+        json_roundtrip(ROA_B64, ObjectType::ROA);
+    }
+
+    #[test]
+    fn test_tree_roa() {
+        let encoded = ROA_B64;
+
         decode_and_print(encoded, ObjectType::ROA);
+    }
+}
+ 
+#[cfg(test)]
+mod time_display_tests {
+    use super::{Token, TypeTag};
+
+    fn tok() -> Token {
+        Token::new(TypeTag::OctetString, 0, vec![], 0, 0, 0x17)
+    }
+
+    #[test]
+    fn utc_time_uses_rfc5280_century() {
+        assert_eq!(tok().format_timestamp("990101000000Z").unwrap(), "1999-01-01 00:00:00 UTC");
+        assert_eq!(tok().format_timestamp("500101000000Z").unwrap(), "1950-01-01 00:00:00 UTC");
+        assert_eq!(tok().format_timestamp("490101000000Z").unwrap(), "2049-01-01 00:00:00 UTC");
+    }
+
+    #[test]
+    fn generalized_time_keeps_full_year() {
+        assert_eq!(tok().format_timestamp("19850130112143Z").unwrap(), "1985-01-30 11:21:43 UTC");
+        assert_eq!(tok().format_timestamp("21250130112143Z").unwrap(), "2125-01-30 11:21:43 UTC");
+    }
+
+    #[test]
+    fn iso_time_display() {
+        assert_eq!(Token::format_iso_time("20250130112143Z").unwrap(), "2025-01-30 11:21:43 UTC");
+        assert_eq!(Token::format_iso_time("2025-01-30T13:21:43+02:00").unwrap(), "2025-01-30 11:21:43 UTC");
     }
 }

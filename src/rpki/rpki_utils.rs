@@ -92,33 +92,29 @@ pub fn parse_ip_from_string(input: &str) -> Result<Vec<u8>, String>{
         return Err("Invalid IP format".to_string());
     };
 
+    let total_bits = octets.len() * 8;
     let prefix_length = if !p_len.is_empty() {
-        p_len.parse::<usize>().map_err(|_| "Invalid prefix length".to_string())?
+        p_len.trim().parse::<usize>().map_err(|_| "Invalid prefix length".to_string())?
     }
     else{
-        octets.len()
+        total_bits
     };
 
-
-
-    // Calculate padding
-    let total_bits = if octets.len() == 4{32} else {128};
     if prefix_length > total_bits{
-        return Err("Prefix length exceeds total bits for IPv4".to_string());
-    }
-    let full_bytes = prefix_length / 8;
-    let padding_amount = prefix_length % 8;
-    if full_bytes < octets.len() && padding_amount > 0{
-        octets.truncate(full_bytes + 1);
-    }
-    if padding_amount > 0{
-        let mask = 0xFF << (padding_amount);
-        if full_bytes < octets.len(){
-            octets[full_bytes] = octets[full_bytes] & mask;
-        }
+        return Err(format!("Prefix length exceeds {} bits", total_bits));
     }
 
-    let mut output = vec![ 8 - padding_amount as u8];
+    // RFC 3779: only the bytes covering the prefix, with the unused bits of the last byte
+    // zeroed and their count in the leading byte
+    let used_bytes = (prefix_length + 7) / 8;
+    let unused_bits = used_bytes * 8 - prefix_length;
+    octets.truncate(used_bytes);
+    if unused_bits > 0 {
+        let last = octets.len() - 1;
+        octets[last] &= 0xFFu8 << unused_bits;
+    }
+
+    let mut output = vec![unused_bits as u8];
     output.extend(octets);
 
     Ok(output)
