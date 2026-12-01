@@ -10,6 +10,7 @@ use crate::{
 #[cfg(feature = "research")]
 use research::prot;
 use base64::{prelude::BASE64_STANDARD, Engine};
+use serde_json::{json, Value as JsonValue};
 use chrono::{DateTime, TimeZone, Utc};
 use rand::prelude::SliceRandom;
 use rand::Rng;
@@ -18,7 +19,7 @@ use std::{
     fmt,
     str::from_utf8,
 };
-use serde_json::{json, Value as JsonValue};
+// use serde_json::{json, Value as JsonValue};
 
 use crate::asn1_parser::Element;
 use crate::labels::LabelName::{SignedObjectContentInfo, SignedObjectEncapContentInfo};
@@ -758,46 +759,46 @@ impl Tree {
     /// the node carries no label), the node id and, for content nodes, the pretty printed content.
     /// The tag byte and the hex encoded content are stored as well, so that a tree written with
     /// this function can be read back in with [`Tree::from_json`].
-    pub fn to_json(&self, node_id: usize) -> JsonValue {
-        let node = match self.get_node(node_id) {
-            Some(node) => node,
-            None => return JsonValue::Null,
-        };
+    // pub fn to_json(&self, node_id: usize) -> JsonValue {
+    //     let node = match self.get_node(node_id) {
+    //         Some(node) => node,
+    //         None => return JsonValue::Null,
+    //     };
 
-        let name = node
-            .info
-            .clone()
-            .map(|l| format!("{}.{}", l.name.short_label(), l.index))
-            .unwrap_or_else(|| node_id.to_string());
+    //     let name = node
+    //         .info
+    //         .clone()
+    //         .map(|l| format!("{}.{}", l.name.short_label(), l.index))
+    //         .unwrap_or_else(|| node_id.to_string());
 
-        let mut obj = serde_json::Map::new();
-        obj.insert("name".to_string(), json!(name));
-        obj.insert("id".to_string(), json!(node.id));
-        obj.insert("tag".to_string(), json!(node.tag_u));
-        obj.insert("type".to_string(), json!(format!("{:?}", node.tag)));
+    //     let mut obj = serde_json::Map::new();
+    //     obj.insert("name".to_string(), json!(name));
+    //     obj.insert("id".to_string(), json!(node.id));
+    //     obj.insert("tag".to_string(), json!(node.tag_u));
+    //     obj.insert("type".to_string(), json!(format!("{:?}", node.tag)));
 
-        if let Some(label) = &node.info {
-            if let Ok(label) = serde_json::to_value(label) {
-                obj.insert("label".to_string(), label);
-            }
-        }
+    //     if let Some(label) = &node.info {
+    //         if let Ok(label) = serde_json::to_value(label) {
+    //             obj.insert("label".to_string(), label);
+    //         }
+    //     }
 
-        // Nodes with children hold their value in the children, only leaf content nodes carry
-        // content of their own.
-        if node.tag.is_content() && node.children.is_empty() {
-            let (_, _, _, con_val) = node.to_string_pretty();
-            obj.insert("content".to_string(), json!(con_val.1));
-            obj.insert("content_human".to_string(), json!(con_val.2));
-            obj.insert("data".to_string(), json!(hex::encode(&node.data)));
-        }
+    //     // Nodes with children hold their value in the children, only leaf content nodes carry
+    //     // content of their own.
+    //     if node.tag.is_content() && node.children.is_empty() {
+    //         let (_, _, _, con_val) = node.to_string_pretty();
+    //         obj.insert("content".to_string(), json!(con_val.1));
+    //         obj.insert("content_human".to_string(), json!(con_val.2));
+    //         obj.insert("data".to_string(), json!(hex::encode(&node.data)));
+    //     }
 
-        if !node.children.is_empty() {
-            let children: Vec<JsonValue> = node.children.iter().map(|c| self.to_json(*c)).collect();
-            obj.insert("children".to_string(), json!(children));
-        }
+    //     if !node.children.is_empty() {
+    //         let children: Vec<JsonValue> = node.children.iter().map(|c| self.to_json(*c)).collect();
+    //         obj.insert("children".to_string(), json!(children));
+    //     }
 
-        JsonValue::Object(obj)
-    }
+    //     JsonValue::Object(obj)
+    // }
 
     /// Serialize the whole tree into a pretty printed JSON string.
     pub fn to_json_string(&self) -> String {
@@ -824,57 +825,57 @@ impl Tree {
     }
 
     /// Restore a single node and, recursively, all its children.
-    fn node_from_json(&mut self, value: &JsonValue, parent: Option<usize>) -> Result<usize, String> {
-        let obj = value
-            .as_object()
-            .ok_or_else(|| "Expected a JSON object for every node".to_string())?;
+    // fn node_from_json(&mut self, value: &JsonValue, parent: Option<usize>) -> Result<usize, String> {
+    //     let obj = value
+    //         .as_object()
+    //         .ok_or_else(|| "Expected a JSON object for every node".to_string())?;
 
-        let id = obj
-            .get("id")
-            .and_then(|v| v.as_u64())
-            .ok_or_else(|| "Node is missing the field `id`".to_string())? as usize;
+    //     let id = obj
+    //         .get("id")
+    //         .and_then(|v| v.as_u64())
+    //         .ok_or_else(|| "Node is missing the field `id`".to_string())? as usize;
 
-        let tag = obj
-            .get("tag")
-            .and_then(|v| v.as_u64())
-            .ok_or_else(|| format!("Node {} is missing the field `tag`", id))? as u8;
+    //     let tag = obj
+    //         .get("tag")
+    //         .and_then(|v| v.as_u64())
+    //         .ok_or_else(|| format!("Node {} is missing the field `tag`", id))? as u8;
 
-        if self.tokens.contains_key(&id) {
-            return Err(format!("Duplicate node id {}", id));
-        }
+    //     if self.tokens.contains_key(&id) {
+    //         return Err(format!("Duplicate node id {}", id));
+    //     }
 
-        let data = match obj.get("data").and_then(|v| v.as_str()) {
-            Some(data) => {
-                hex::decode(data).map_err(|e| format!("Node {} has invalid content: {}", id, e))?
-            }
-            None => Vec::new(),
-        };
+    //     let data = match obj.get("data").and_then(|v| v.as_str()) {
+    //         Some(data) => {
+    //             hex::decode(data).map_err(|e| format!("Node {} has invalid content: {}", id, e))?
+    //         }
+    //         None => Vec::new(),
+    //     };
 
-        // The root is its own parent, just like in a freshly parsed tree.
-        let parent = parent.unwrap_or(id);
+    //     // The root is its own parent, just like in a freshly parsed tree.
+    //     let parent = parent.unwrap_or(id);
 
-        let mut token = Token::new(TypeTag::from_type_id(tag), data.len(), data, parent, id, tag);
-        token.visual_tag = vec![tag];
+    //     let mut token = Token::new(TypeTag::from_type_id(tag), data.len(), data, parent, id, tag);
+    //     token.visual_tag = vec![tag];
 
-        if let Some(label) = obj.get("label").filter(|l| !l.is_null()) {
-            let label: Label = serde_json::from_value(label.clone())
-                .map_err(|e| format!("Node {} has an invalid label: {}", id, e))?;
-            self.labels.insert(label.clone(), id);
-            token.info = Some(label);
-        }
+    //     if let Some(label) = obj.get("label").filter(|l| !l.is_null()) {
+    //         let label: Label = serde_json::from_value(label.clone())
+    //             .map_err(|e| format!("Node {} has an invalid label: {}", id, e))?;
+    //         self.labels.insert(label.clone(), id);
+    //         token.info = Some(label);
+    //     }
 
-        self.tokens.insert(id, token);
+    //     self.tokens.insert(id, token);
 
-        if let Some(children) = obj.get("children").and_then(|v| v.as_array()) {
-            let mut child_ids = Vec::with_capacity(children.len());
-            for child in children {
-                child_ids.push(self.node_from_json(child, Some(id))?);
-            }
-            self.tokens.get_mut(&id).unwrap().children = child_ids;
-        }
+    //     if let Some(children) = obj.get("children").and_then(|v| v.as_array()) {
+    //         let mut child_ids = Vec::with_capacity(children.len());
+    //         for child in children {
+    //             child_ids.push(self.node_from_json(child, Some(id))?);
+    //         }
+    //         self.tokens.get_mut(&id).unwrap().children = child_ids;
+    //     }
 
-        Ok(id)
-    }
+    //     Ok(id)
+    // }
 
 
 
@@ -1808,8 +1809,9 @@ impl Tree {
                     }
                     return (c, s);
                 }
-
-                let s = format!("{} [{}] Typ{} {:?}\n", space, descr(), node.tag_u, node.data);
+                
+                let typ = node.tag;
+                let s = format!("{} [{}] Typ{} {:?}\n", space, descr(), format!("{:?}", node.tag), node.data);
                 return (1, s);
             }
             TypeTag::Set => {
@@ -1913,6 +1915,130 @@ impl Tree {
                 }
             }
         }
+    }
+
+    /// Build a JSON representation of the subtree rooted at `node_id`.
+    ///
+    /// Every node becomes an object carrying the name of the field (its label, or the node id if
+    /// the node carries no label), the node id and, for content nodes, the pretty printed content.
+    /// The tag byte and the hex encoded content are stored as well, so that a tree written with
+    /// this function can be read back in with [`Tree::from_json`].
+    pub fn to_json(&self, node_id: usize) -> JsonValue {
+        let node = match self.get_node(node_id) {
+            Some(node) => node,
+            None => return JsonValue::Null,
+        };
+
+        let name = node
+            .info
+            .clone()
+            .map(|l| format!("{}.{}", l.name.short_label(), l.index))
+            .unwrap_or_else(|| node_id.to_string());
+
+        let mut obj = serde_json::Map::new();
+        obj.insert("name".to_string(), json!(name));
+        obj.insert("id".to_string(), json!(node.id));
+        obj.insert("tag".to_string(), json!(node.tag_u));
+        obj.insert("type".to_string(), json!(format!("{:?}", node.tag)));
+
+        if let Some(label) = &node.info {
+            if let Ok(label) = serde_json::to_value(label) {
+                obj.insert("label".to_string(), label);
+            }
+        }
+
+        // Nodes with children hold their value in the children, only leaf content nodes carry
+        // content of their own.
+        if node.tag.is_content() && node.children.is_empty() {
+            let (_, _, _, con_val) = node.to_string_pretty();
+            obj.insert("content".to_string(), json!(con_val.1));
+            obj.insert("content_human".to_string(), json!(con_val.2));
+            obj.insert("data".to_string(), json!(hex::encode(&node.data)));
+        }
+
+        if !node.children.is_empty() {
+            let children: Vec<JsonValue> = node.children.iter().map(|c| self.to_json(*c)).collect();
+            obj.insert("children".to_string(), json!(children));
+        }
+
+        JsonValue::Object(obj)
+    }
+
+    /// Serialize the whole tree into a pretty printed JSON string.
+    // pub fn to_json_string(&self) -> String {
+    //     serde_json::to_string_pretty(&self.to_json(self.root_id)).unwrap_or_default()
+    // }
+
+    // /// Read an object back from the JSON produced by [`Tree::to_json`].
+    // pub fn from_json(json: &str) -> Result<Tree, String> {
+    //     let value: JsonValue = serde_json::from_str(json).map_err(|e| format!("Invalid JSON: {}", e))?;
+    //     Tree::from_json_value(&value)
+    // }
+
+    // /// Read an object back from an already parsed JSON value, see [`Tree::from_json`].
+    // pub fn from_json_value(value: &JsonValue) -> Result<Tree, String> {
+    //     let mut tree = Tree::new();
+    //     let root_id = tree.node_from_json(value, None)?;
+
+    //     tree.root_id = root_id;
+    //     tree.cur_index = tree.tokens.keys().max().cloned().unwrap_or(0);
+    //     // The lengths are not part of the JSON, they are recomputed from the content instead.
+    //     tree.fix_sizes(false);
+
+    //     Ok(tree)
+    // }
+
+    /// Restore a single node and, recursively, all its children.
+    fn node_from_json(&mut self, value: &JsonValue, parent: Option<usize>) -> Result<usize, String> {
+        let obj = value
+            .as_object()
+            .ok_or_else(|| "Expected a JSON object for every node".to_string())?;
+
+        let id = obj
+            .get("id")
+            .and_then(|v| v.as_u64())
+            .ok_or_else(|| "Node is missing the field `id`".to_string())? as usize;
+
+        let tag = obj
+            .get("tag")
+            .and_then(|v| v.as_u64())
+            .ok_or_else(|| format!("Node {} is missing the field `tag`", id))? as u8;
+
+        if self.tokens.contains_key(&id) {
+            return Err(format!("Duplicate node id {}", id));
+        }
+
+        let data = match obj.get("data").and_then(|v| v.as_str()) {
+            Some(data) => {
+                hex::decode(data).map_err(|e| format!("Node {} has invalid content: {}", id, e))?
+            }
+            None => Vec::new(),
+        };
+
+        // The root is its own parent, just like in a freshly parsed tree.
+        let parent = parent.unwrap_or(id);
+
+        let mut token = Token::new(TypeTag::from_type_id(tag), data.len(), data, parent, id, tag);
+        token.visual_tag = vec![tag];
+
+        if let Some(label) = obj.get("label").filter(|l| !l.is_null()) {
+            let label: Label = serde_json::from_value(label.clone())
+                .map_err(|e| format!("Node {} has an invalid label: {}", id, e))?;
+            self.labels.insert(label.clone(), id);
+            token.info = Some(label);
+        }
+
+        self.tokens.insert(id, token);
+
+        if let Some(children) = obj.get("children").and_then(|v| v.as_array()) {
+            let mut child_ids = Vec::with_capacity(children.len());
+            for child in children {
+                child_ids.push(self.node_from_json(child, Some(id))?);
+            }
+            self.tokens.get_mut(&id).unwrap().children = child_ids;
+        }
+
+        Ok(id)
     }
 
     pub fn get_node_by_label(&self, label: &Label) -> Option<&Token> {
@@ -2339,7 +2465,6 @@ mod test {
     use crate::rpki::rpki::ObjectType;
     // use crate::tree_parser::int_to_hex;
     use base64::Engine;
-    use serde::__private::from_utf8_lossy;
 
     // #[test]
     // fn test_int_to_hex() {
@@ -2348,48 +2473,7 @@ mod test {
     //     }
     // }
 
-    fn decode_and_print(encoded: &str, object_type: ObjectType) {
-        let content = base64::engine::general_purpose::STANDARD
-            .decode(encoded)
-            .unwrap();
-        let parsed = crate::rpki::rpki::RpkiObject::parse_as(&content, object_type).unwrap();
-
-        let mut ids: Vec<_> = parsed.content.tokens.keys().collect();
-        ids.sort();
-        for i in ids {
-            let node = &parsed.content.tokens[i];
-            println!("{i} {:?} {}", &node, from_utf8_lossy(node.data.as_slice()));
-        }
-
-        println!("{:?}", &parsed.content.labels);
-    }
-
-    #[test]
-    fn test_serde_labels_roundtrip() {
-        use crate::labeling::Label;
-        use crate::labels::LabelName;
-
-        let mut tree = crate::tree_parser::Tree::new();
-        tree.labels.insert(Label::new(LabelName::Custom("a".to_string()), 0), 1);
-        tree.labels.insert(Label::new(LabelName::Custom("b".to_string()), 2), 3);
-
-        let json = serde_json::to_string(&tree).expect("labelled tree must serialize");
-        let restored: crate::tree_parser::Tree = serde_json::from_str(&json).unwrap();
-        assert_eq!(restored.labels, tree.labels);
-    }
-
-    #[test]
-    fn test_serde_legacy_empty_labels() {
-        let tree = crate::tree_parser::Tree::new();
-        let mut v: serde_json::Value = serde_json::to_value(&tree).unwrap();
-        v["labels"] = serde_json::json!({});
-        let restored: crate::tree_parser::Tree = serde_json::from_value(v).unwrap();
-        assert!(restored.labels.is_empty());
-    }
-
-    #[test]
-    fn test_tree_cert() {
-        let encoded = "MIIGajCCBVKgAwIBAgIUAQ0Mn0MoWEm/N8RwcTfl5ngiCgAwDQYJKoZIhvcNAQELBQAwLzE\
+    const CERT_B64: &str = "MIIGajCCBVKgAwIBAgIUAQ0Mn0MoWEm/N8RwcTfl5ngiCgAwDQYJKoZIhvcNAQELBQAwLzE\
         tMCsGA1UEAxMkNWU0YTIzZWEtZTgwYS00MDNlLWIwOGMtMjE3MWRhMjE1N2QzMB4XDTI1MDUwNTAwNDUzNVoXDTI3MD\
         gwODAwNDUzNVowLzEtMCsGA1UEAxMkMDM1NzI3MmMtYTc5YS00NWJmLTk1ODYtOTJkZDQ5ZWYzMjIzMIIBIjANBgkqh\
         kiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAmh7Vt6pWeKj3En/dL2k3uuyQA+/x7dHIQb/K9DpSU6ROR4xRB13okYgkEUOA\
@@ -2415,12 +2499,7 @@ mod test {
         IK2GPZotfxp7WpIst6toC+2pWaGLZWM0hTCSf/FZ2Uthc883xIqqyMb0ttxXaXqFRVdpKV9mJSGWWmgPAsK2tRCXz6e\
         QjpYtwrJ4ql4WlT46LjCPq3drhPJDr4=";
 
-        decode_and_print(encoded, ObjectType::CERTCA);
-    }
-
-    #[test]
-    fn test_tree_roa() {
-        let encoded = "MIIGdQYJKoZIhvcNAQcCoIIGZjCCBmICAQMxDTALBglghkgBZQMEAgEwKAYLKoZIhvcNAQk\
+    const ROA_B64: &str = "MIIGdQYJKoZIhvcNAQcCoIIGZjCCBmICAQMxDTALBglghkgBZQMEAgEwKAYLKoZIhvcNAQk\
         QARigGQQXMBUCASIwEDAOBAIAATAIMAYDBAAKAAGgggR0MIIEcDCCA1igAwIBAgIBATANBgkqhkiG9w0BAQsFADAzMT\
         EwLwYDVQQDEyhiNzY3NDJlMDlkY2NmMGRkNjBmYTczZTc1NmM5ZmY1MjQ2ZDUzNTA0MB4XDTI2MDQxODIwMTY0MVoXD\
         TI2MDcxODIwMTY0MVowMzExMC8GA1UEAxMoMWFkNDAyYTlkZTAwZDJlNTQyMDczYjhkMzRkNzVjN2IzYWIwOWI5MzCC\
@@ -2445,6 +2524,91 @@ mod test {
         hvBENxKCFgQMCzAWvvjvFjRObFBA5ZFpRw1v/73CkVNiCZSYobNcogmB2JRm6sJWsw77ks/HMZYyvWnCT+uEhq3RyMi\
         vQaw3sgGm12KLkKxQJmivDHH1pzBVGaU77zwGUNb8ziiYb3XDvzURVlv5r+8GIWv+kADzG80JEjidwJoKPYkcLnRUci\
         AxildEsIELxwnjDClEdkjn2tPdzQSC0Y9MO1MtoM1AP3nA==";
+
+    fn decode_and_print(encoded: &str, object_type: ObjectType) {
+        let content = base64::engine::general_purpose::STANDARD
+            .decode(encoded)
+            .unwrap();
+        let parsed = crate::rpki::rpki::RpkiObject::parse_as(&content, object_type).unwrap();
+
+        let mut ids: Vec<_> = parsed.content.tokens.keys().collect();
+        ids.sort();
+        for i in ids {
+            let node = &parsed.content.tokens[i];
+            println!("{i} {:?} {}", &node, String::from_utf8_lossy(node.data.as_slice()));
+        }
+
+        println!("{:?}", &parsed.content.labels);
+    }
+
+    #[test]
+    fn test_tree_cert() {
+        let encoded = CERT_B64;
+
+        decode_and_print(encoded, ObjectType::CERTCA);
+    }
+
+    fn serde_roundtrip(encoded: &str, object_type: ObjectType) {
+        let content = base64::engine::general_purpose::STANDARD.decode(encoded).unwrap();
+        let parsed = crate::rpki::rpki::RpkiObject::parse_as(&content, object_type).unwrap();
+        assert!(!parsed.content.labels.is_empty());
+
+        let json = serde_json::to_string(&parsed.content).expect("labelled tree must serialize");
+        let restored: crate::tree_parser::Tree = serde_json::from_str(&json).unwrap();
+
+        assert!(restored == parsed.content);
+        assert_eq!(restored.encode(), parsed.content.encode());
+    }
+
+    #[test]
+    fn test_serde_roundtrip_cert() {
+        serde_roundtrip(CERT_B64, ObjectType::CERTCA);
+    }
+
+    #[test]
+    fn test_serde_roundtrip_roa() {
+        serde_roundtrip(ROA_B64, ObjectType::ROA);
+    }
+
+    #[test]
+    fn test_serde_legacy_empty_labels() {
+        let tree = crate::tree_parser::Tree::new();
+        let mut v: serde_json::Value = serde_json::to_value(&tree).unwrap();
+        v["labels"] = serde_json::json!({});
+        let restored: crate::tree_parser::Tree = serde_json::from_value(v).unwrap();
+        assert!(restored.labels.is_empty());
+    }
+
+    fn json_roundtrip(encoded: &str, object_type: ObjectType) {
+        let content = base64::engine::general_purpose::STANDARD
+            .decode(encoded)
+            .unwrap();
+        let parsed = crate::rpki::rpki::RpkiObject::parse_as(&content, object_type).unwrap();
+
+        let json = parsed.content.to_json_string();
+        let restored = crate::tree_parser::Tree::from_json(&json).unwrap();
+
+        assert_eq!(restored.root_id, parsed.content.root_id);
+        assert_eq!(restored.tokens.len(), parsed.content.tokens.len());
+        assert_eq!(restored.labels, parsed.content.labels);
+        // The restored tree has to encode back to the very same bytes.
+        assert_eq!(restored.encode(), parsed.content.encode());
+        assert_eq!(restored.to_json_string(), json);
+    }
+
+    #[test]
+    fn test_json_roundtrip_cert() {
+        json_roundtrip(CERT_B64, ObjectType::CERTCA);
+    }
+
+    #[test]
+    fn test_json_roundtrip_roa() {
+        json_roundtrip(ROA_B64, ObjectType::ROA);
+    }
+
+    #[test]
+    fn test_tree_roa() {
+        let encoded = ROA_B64;
 
         decode_and_print(encoded, ObjectType::ROA);
     }
