@@ -1911,7 +1911,7 @@ impl Tree {
                     let res = self.to_string(node.children[0], cur_depth + 1);
                     c += res.0;
                     s += &res.1;
-                    return (c, s);
+                    return (c, s); 
                 }
             }
         }
@@ -2613,3 +2613,4 @@ mod test {
         decode_and_print(encoded, ObjectType::ROA);
     }
 }
+ 
