@@ -2599,8 +2599,8 @@ pub fn rpki_oid_map() -> HashMap<&'static str, &'static str> {
         ("2.5.4.11", "organizationalUnitName"),
         ("1.3.6.1.5.5.7.48.5",  "id-ad-caRepository"),
         ("1.3.6.1.5.5.7.48.10", "id-ad-rpkiManifest"),
-        ("1.3.6.1.5.5.7.48.13", "id-ad-signedObject"),
-        ("1.3.6.1.5.5.7.48.11", "id-ad-rpkiNotify"),
+        ("1.3.6.1.5.5.7.48.11", "id-ad-signedObject"),
+        ("1.3.6.1.5.5.7.48.13", "id-ad-rpkiNotify"),
         ("1.3.6.1.5.5.7.48.2",  "id-ad-caIssuers"),
         ("1.3.6.1.5.5.7.48.1",  "id-ad-ocsp"),
 
@@ -2620,6 +2620,7 @@ pub fn rpki_oid_map() -> HashMap<&'static str, &'static str> {
 
 #[cfg(test)]
 mod test {
+    use crate::labels::LabelName;
     use crate::rpki::rpki::ObjectType;
     // use crate::tree_parser::int_to_hex;
     use base64::Engine;
@@ -2704,6 +2705,40 @@ mod test {
         let encoded = CERT_B64;
 
         decode_and_print(encoded, ObjectType::CERTCA);
+    }
+
+    fn sia_method(encoded: &str, object_type: ObjectType, label: LabelName) -> serde_json::Value {
+        let content = base64::engine::general_purpose::STANDARD
+            .decode(encoded)
+            .unwrap();
+        let parsed = crate::rpki::rpki::RpkiObject::parse_as(&content, object_type).unwrap();
+        let node = parsed.content.get_node_by_label(&label.into()).unwrap();
+        parsed.content.to_json(node.id)
+    }
+
+    #[test]
+    fn test_sia_notification_oid() {
+        let method = sia_method(
+            CERT_B64,
+            ObjectType::CERTCA,
+            LabelName::CertExtSiaNotificationOid,
+        );
+        assert_eq!(method["content"], "id-ad-rpkiNotify (1.3.6.1.5.5.7.48.13)");
+        assert_eq!(method["content_human"], "1.3.6.1.5.5.7.48.13");
+    }
+
+    #[test]
+    fn test_sia_signed_object_oid() {
+        let method = sia_method(
+            ROA_B64,
+            ObjectType::ROA,
+            LabelName::CertExtSiaSignedObjectOid,
+        );
+        assert_eq!(
+            method["content"],
+            "id-ad-signedObject (1.3.6.1.5.5.7.48.11)"
+        );
+        assert_eq!(method["content_human"], "1.3.6.1.5.5.7.48.11");
     }
 
     fn serde_roundtrip(encoded: &str, object_type: ObjectType) {
